@@ -17,7 +17,7 @@ Checks Node (>= 22.15: zstd in `node:zlib`, `node:sqlite`) and runs `npm install
 
 **adb.** When Android platform-tools (`adb`) is missing, setup installs it: with Homebrew on a Mac, `dnf`, `apt-get` or
 `pacman` on Linux (it asks for your password), or else Google's platform-tools zip unpacked for your user only in
-`~/.local/share/boar-gopack/platform-tools` (no password needed). `make setup --no-install` skips it.
+`~/.local/share/boar-gopack/platform-tools` (no password needed). `make setup ARGS=--no-install` skips installing (npm and adb).
 
 **The phone.** Setup reads `adb devices` and says what to do next. It never changes anything on the phone.
 

@@ -28,11 +28,15 @@ function which(cmd, env = process.env) {
 /** Where Go Pack unpacks Google's platform-tools when no package manager installs adb (no root needed). */
 export const LOCAL_TOOLS = join(homedir(), ".local/share/boar-gopack");
 
-export function findAdb(env = process.env) {
-  const onPath = which("adb", env);
+/** adb's file name on this OS. */
+export const adbName = (os = platform()) => (os === "win32" ? "adb.exe" : "adb");
+
+export function findAdb(env = process.env, os = platform()) {
+  const name = adbName(os);
+  const onPath = which(name, env);
   if (onPath) return onPath;
   const sdks = [env.ANDROID_HOME, env.ANDROID_SDK_ROOT, join(homedir(), "Android/Sdk"), join(homedir(), "Library/Android/sdk"), LOCAL_TOOLS];
-  for (const s of sdks) if (s && existsSync(join(s, "platform-tools/adb"))) return join(s, "platform-tools/adb");
+  for (const s of sdks) if (s && existsSync(join(s, "platform-tools", name))) return join(s, "platform-tools", name);
   return null;
 }
 
@@ -62,7 +66,17 @@ export function adbInstallPlans(os = platform(), env = process.env) {
 }
 
 /** Downloads Google's platform-tools into [LOCAL_TOOLS] (no root): the path to adb, or null. */
+/** How to unpack a zip here: unzip, else Python's zipfile, else tar where tar reads zip (macOS, Windows 10+; GNU tar doesn't). */
+export function unzipCommand(zip, dest, os = platform(), env = process.env) {
+  if (which("unzip", env)) return ["unzip", "-q", "-o", zip, "-d", dest];
+  if (which("python3", env)) return ["python3", "-m", "zipfile", "-e", zip, dest];
+  if (os === "darwin" || os === "win32") return ["tar", "-xf", zip, "-C", dest];
+  return null;
+}
+
 export async function installPlatformToolsZip({ os = platform(), dest = LOCAL_TOOLS, log = () => {} } = {}) {
+  // Checked before downloading: without a way to unpack it, say what to install.
+  if (!unzipCommand("x", dest, os)) throw new Error("can't unpack the platform-tools zip: install unzip (sudo apt install unzip / sudo dnf install unzip) and run make setup again");
   const url = platformToolsUrl(os);
   log(`downloading ${url}`);
   const res = await fetch(url);
@@ -72,11 +86,12 @@ export async function installPlatformToolsZip({ os = platform(), dest = LOCAL_TO
   writeFileSync(zip, Buffer.from(await res.arrayBuffer()));
   rmSync(join(dest, "platform-tools"), { recursive: true, force: true });
   // unzip where it exists; bsdtar (macOS, Windows 10+) reads zip files too.
-  const r = which("unzip") ? spawnSync("unzip", ["-q", "-o", zip, "-d", dest], { encoding: "utf8" })
-    : spawnSync("tar", ["-xf", zip, "-C", dest], { encoding: "utf8" });
+  const [cmd, ...args] = unzipCommand(zip, dest, os);
+  const r = spawnSync(cmd, args, { encoding: "utf8" });
   rmSync(zip, { force: true });
   if (r.status !== 0) throw new Error(`unpack failed: ${(r.stderr || "").trim()}`);
-  const adb = join(dest, "platform-tools", os === "win32" ? "adb.exe" : "adb");
+  const adb = join(dest, "platform-tools", adbName(os));
+  if (existsSync(adb) && os !== "win32") spawnSync("chmod", ["+x", adb]);
   return existsSync(adb) ? adb : null;
 }
 

@@ -11,7 +11,7 @@ import { countSelect, writePlainSelect } from "../gopack/lib/inputs.mjs";
 import { charsToDepth, checkName, depthToChars, packName, parseName } from "../gopack/lib/naming.mjs";
 import { makeStages, renderBuild, renderHeader, renderStage } from "../gopack/lib/plan.mjs";
 import { applyEvent, parseLine, upsertCatalog } from "../gopack/lib/runner.mjs";
-import { nodeOk, parseAdbDevices, platformToolsUrl, adbInstallPlans, stateAdvice, USB_STEPS } from "../gopack/lib/setup.mjs";
+import { nodeOk, parseAdbDevices, platformToolsUrl, adbInstallPlans, stateAdvice, USB_STEPS, adbName, unzipCommand } from "../gopack/lib/setup.mjs";
 
 const MB = 1024 * 1024;
 
@@ -312,4 +312,12 @@ test("setup: the USB-debugging steps and what each phone state asks of the perso
   assert.match(stateAdvice("offline"), /plug/);
   assert.deepEqual(parseAdbDevices("List of devices attached\nABC\tno permissions (missing udev rules); see [http://...]\n"), [{ serial: "ABC", state: "no permissions" }]);
   assert.match(stateAdvice("no permissions"), /udev/);
+});
+
+test("setup: adb.exe on Windows, adb elsewhere; a zip unpacks with unzip, python3, or tar only where tar reads zip", () => {
+  assert.equal(adbName("win32"), "adb.exe");
+  assert.equal(adbName("linux"), "adb");
+  // Nothing on PATH: GNU tar can't read zip, so Linux has no way; macOS's tar can.
+  assert.equal(unzipCommand("a.zip", "d", "linux", { PATH: "" }), null);
+  assert.deepEqual(unzipCommand("a.zip", "d", "darwin", { PATH: "" }), ["tar", "-xf", "a.zip", "-C", "d"]);
 });
