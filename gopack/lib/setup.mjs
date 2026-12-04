@@ -89,7 +89,11 @@ export async function installPlatformToolsZip({ os = platform(), dest = LOCAL_TO
   const [cmd, ...args] = unzipCommand(zip, dest, os);
   const r = spawnSync(cmd, args, { encoding: "utf8" });
   rmSync(zip, { force: true });
-  if (r.status !== 0) throw new Error(`unpack failed: ${(r.stderr || "").trim()}`);
+  if (r.status !== 0) {
+    // A half-written adb would pass for installed next time: nothing stays.
+    rmSync(join(dest, "platform-tools"), { recursive: true, force: true });
+    throw new Error(`unpack failed: ${(r.stderr || "").trim()}`);
+  }
   const adb = join(dest, "platform-tools", adbName(os));
   if (existsSync(adb) && os !== "win32") spawnSync("chmod", ["+x", adb]);
   return existsSync(adb) ? adb : null;
