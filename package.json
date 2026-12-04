@@ -1,0 +1,18 @@
+{
+  "name": "boar-pack-builder",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "BOAR's pack builder, first module: the full-source oracle (all of Wikipedia, uncapped, per section, FTS5).",
+  "engines": { "node": ">=22.15" },
+  "scripts": {
+    "build:pt": "node scripts/oracle-build.mjs --lang pt",
+    "build:en": "node scripts/oracle-build.mjs --lang en",
+    "tag": "node scripts/oracle-tag.mjs",
+    "test": "node --test test/*.mjs"
+  },
+  "dependencies": {
+    "hyparquet": "1.31.2",
+    "hyparquet-compressors": "1.1.2"
+  }
+}

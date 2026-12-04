@@ -1,0 +1,50 @@
+{
+  "_doc": "Build parameters for the full-source oracle (oracle-build.mjs). Paths starting with ~ are expanded. Every value that shapes the text or the index is here, so a later pack builder can reuse the same numbers.",
+  "outDir": "~/.cache/boar-oracle",
+  "text": {
+    "_doc": "Article text = '# Title' + infobox Key facts (infoboxChars, the packs' 800) + body without its own title heading: the same text build-wiki-pack.mjs makes, uncapped (capChars 0). If the infobox has more than infoboxChars, every fact is also kept as an extra section with path '(infobox, all facts)' and no offsets.",
+    "capChars": 0,
+    "infoboxChars": 800,
+    "keepFullInfobox": true,
+    "minArticleChars": 1
+  },
+  "sections": {
+    "_doc": "One row per heading: the text under it up to the next heading of any level. Path = heading names in force, level 1 (the title) dropped, joined with ' > '. Lead path is ''.",
+    "pathSeparator": " > "
+  },
+  "passages": {
+    "_doc": "Passage size used when checking a key fact (all regexes inside one passage): the packs' chunkArticle(text, chunkChars, maxChunkChars).",
+    "chunkChars": 1000,
+    "maxChunkChars": 1500
+  },
+  "fts": {
+    "_doc": "FTS5 over sections(title, path, body), external content. Tokenizers are the packs' (meta.tokenizer of wiki-core-en.v2 and wiki-core-pt).",
+    "detail": "full"
+  },
+  "langs": {
+    "en": {
+      "shards": "~/.cache/boar-topic-packs/finewiki/enwiki-000_*.parquet",
+      "tokenizer": "porter unicode61 remove_diacritics 2",
+      "packCap": 5500,
+      "redirects": "~/.cache/boar-topic-packs/dumps/enwiki-latest-redirect.sql.gz",
+      "index": "~/.cache/boar-topic-packs/dumps/enwiki-latest-pages-articles-multistream-index.txt.bz2"
+    },
+    "pt": {
+      "shards": "~/.cache/boar-topic-packs/finewiki/ptwiki-000_*.parquet",
+      "tokenizer": "unicode61 remove_diacritics 2",
+      "packCap": 6000,
+      "redirects": "~/.cache/boar-topic-packs/dumps/ptwiki-latest-redirect.sql.gz",
+      "index": "~/.cache/boar-topic-packs/dumps/ptwiki-latest-pages-articles-multistream-index.txt.bz2"
+    }
+  },
+  "build": {
+    "jobs": 6,
+    "nice": 10
+  },
+  "naming": {
+    "_doc": "Fields for the convention name (docs/NAMING.md). Layer 1 writes the work name oracle-<lang>.sqlite (FTS only, no vectors). With --out-name convention the builder writes <corpus>-<scope>-<lang>-<depth>-<embed>.sqlite instead, e.g. wiki-all-pt-full-r2.sqlite: use it once Layer 2 adds the r2 vectors to the same file.",
+    "corpus": "wiki",
+    "scope": "all",
+    "embed": "r2"
+  }
+}

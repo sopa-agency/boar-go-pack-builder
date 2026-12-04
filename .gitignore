@@ -1,0 +1,37 @@
+# Corpora and dumps — data, never committed (tens of GB)
+corpora/
+dumps/
+*.xml
+*.xml.bz2
+*.bz2
+*.jsonl
+*.jsonl.gz
+
+# Built packs / indexes — local output (dist/), to the phone over USB; never git
+dist/
+out/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+
+# Vector / embedding artifacts
+*.onnx
+*.npy
+*.faiss
+
+# Tooling
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+.env
+
+# oracle build work dirs
+work/
+*.parquet
+*.sqlite-*
+node_modules

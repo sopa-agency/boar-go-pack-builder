@@ -1,0 +1,21 @@
+{
+  "_doc": "Pack filename convention. Human spec: docs/NAMING.md. Order is fixed; separator is a hyphen.",
+  "separator": "-",
+  "extension": ".sqlite",
+  "fields": [
+    { "name": "corpus", "required": true, "enum": ["wiki", "factbook", "wikisource", "law", "mixed"] },
+    { "name": "scope", "required": true, "note": "vital4 | vital5 | all | core, or a topic slug", "topicSlugs": ["history", "geography", "arts", "nature", "business", "sports", "home-diy", "farming", "school", "survival", "food", "vida-pratica", "lusophone"] },
+    { "name": "lang", "required": true, "enum": ["en", "pt", "multi"] },
+    { "name": "depth", "required": true, "note": "<N>c char cap (e.g. 5500c, 12kc) or 'full' for uncapped" },
+    { "name": "embed", "required": true, "enum": ["r2", "bge"] },
+    { "name": "ver", "required": false, "note": "schema/format version, e.g. fmt2" }
+  ],
+  "examples": {
+    "wiki-vital5-en-5500c-r2": "Vital 5 EN core, 5,500-char cap, r2 (ships; was wiki-core-en.v2)",
+    "wiki-history-en-5500c-r2": "History EN topic pack",
+    "law-lusophone-pt-full-r2": "Lusophone law pack, uncapped",
+    "wiki-all-pt-full-r2": "Full PT Wikipedia oracle (~1.1M, uncapped, desktop)",
+    "wiki-all-en-full-r2": "Full EN Wikipedia oracle (~6.9M, uncapped, desktop)",
+    "wiki-vital5-en-12kc-r2": "Depth experiment, 12k arm"
+  }
+}

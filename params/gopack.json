@@ -1,0 +1,23 @@
+{
+  "_doc": "BOAR Go Pack defaults (gopack/). A build config (make build CONFIG=file.json) overrides any of these; paths starting with ~ are expanded. Human guide: docs/GOPACK.md.",
+  "corpus": "wiki",
+  "scope": "vital5",
+  "lang": "en",
+  "depth": "5500c",
+  "embed": "r2",
+  "limit": 0,
+  "skipEmbed": false,
+  "device": "auto",
+  "threads": 8,
+  "redirects": true,
+  "pageviews": true,
+  "paths": {
+    "finewiki": "~/.cache/boar-topic-packs/finewiki",
+    "lists": "~/.cache/boar-topic-packs/lists",
+    "dumps": "~/.cache/boar-topic-packs/dumps",
+    "model": "~/.cache/boar-embedding-r2/granite-embedding-97m-multilingual-r2-Q8_0.gguf",
+    "llamaEmbedding": "~/.cache/boar-topic-packs/bin/llama-embedding",
+    "dist": "dist"
+  },
+  "topicFiles": { "home-diy": "home" }
+}

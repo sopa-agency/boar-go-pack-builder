@@ -1,0 +1,10 @@
+{
+  "_doc": "A test build: the first 300 vital articles in English at 5,500 chars, embedded with r2 on the CPU, no redirects. Minutes, not hours.",
+  "scope": "vital5",
+  "lang": "en",
+  "depth": "5500c",
+  "limit": 300,
+  "device": "cpu",
+  "threads": 6,
+  "redirects": false
+}
