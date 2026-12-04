@@ -11,7 +11,7 @@ import { countSelect, writePlainSelect } from "../gopack/lib/inputs.mjs";
 import { charsToDepth, checkName, depthToChars, packName, parseName } from "../gopack/lib/naming.mjs";
 import { makeStages, renderBuild, renderHeader, renderStage } from "../gopack/lib/plan.mjs";
 import { applyEvent, parseLine, upsertCatalog } from "../gopack/lib/runner.mjs";
-import { nodeOk, parseAdbDevices } from "../gopack/lib/setup.mjs";
+import { nodeOk, parseAdbDevices, platformToolsUrl, adbInstallPlans, stateAdvice, USB_STEPS } from "../gopack/lib/setup.mjs";
 
 const MB = 1024 * 1024;
 
@@ -292,4 +292,24 @@ test("setup: Node version gate and adb devices parsing", () => {
     { serial: "R58", state: "unauthorized" },
   ]);
   assert.deepEqual(parseAdbDevices("* daemon started successfully\nList of devices attached\n\n"), []);
+});
+
+test("setup: adb is installed when missing, with a plan per OS and Google's zip last", () => {
+  assert.equal(platformToolsUrl("linux"), "https://dl.google.com/android/repository/platform-tools-latest-linux.zip");
+  assert.equal(platformToolsUrl("darwin"), "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip");
+  assert.equal(platformToolsUrl("win32"), "https://dl.google.com/android/repository/platform-tools-latest-windows.zip");
+  // No package manager on PATH: no plans, the zip does it.
+  assert.deepEqual(adbInstallPlans("linux", { PATH: "" }), []);
+});
+
+test("setup: the USB-debugging steps and what each phone state asks of the person", () => {
+  assert.equal(USB_STEPS.length, 5);
+  assert.match(USB_STEPS[0], /Build number 7 times/);
+  assert.match(USB_STEPS[1], /USB debugging/);
+  assert.match(USB_STEPS[3], /Allow/);
+  assert.equal(stateAdvice("device"), null);
+  assert.match(stateAdvice("unauthorized"), /tap Allow/);
+  assert.match(stateAdvice("offline"), /plug/);
+  assert.deepEqual(parseAdbDevices("List of devices attached\nABC\tno permissions (missing udev rules); see [http://...]\n"), [{ serial: "ABC", state: "no permissions" }]);
+  assert.match(stateAdvice("no permissions"), /udev/);
 });

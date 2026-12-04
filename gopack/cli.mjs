@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // BOAR Go Pack: a terminal face over the pack builder (scripts/build-wiki-pack.mjs). Wiki text packs only, for now.
 //
-//   node gopack/cli.mjs setup                    check Node, npm install, adb, a phone, the inputs   (make setup)
+//   node gopack/cli.mjs setup                    Node, npm install, adb (installed if missing), phone steps, inputs (make setup)
 //   node gopack/cli.mjs start [--dry-run]        the wizard                                           (make start)
 //   node gopack/cli.mjs build CONFIG [--dry-run] the same build from a JSON config, no questions      (make build CONFIG=…)
 //
@@ -170,7 +170,7 @@ async function main(argv) {
   const [cmd, ...rest] = argv;
   const dryRun = rest.includes("--dry-run");
   const files = rest.filter((x) => !x.startsWith("--"));
-  if (cmd === "setup") return runSetup({ install: !rest.includes("--no-install") });
+  if (cmd === "setup") return await runSetup({ install: !rest.includes("--no-install") });
   const runs = loadTimings().runs;
   const io = createIO();
   try {

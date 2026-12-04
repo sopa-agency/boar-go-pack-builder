@@ -1,7 +1,8 @@
-// make setup: Node version, npm install, Android platform-tools (adb), a phone check, and what's on disk to build
-// from. Reads the phone's presence only (adb devices); never installs, pushes or changes anything on it.
+// make setup: Node version, npm install, Android platform-tools (adb: installed when missing), the USB-debugging steps
+// for the phone, and what's on disk to build from. On the phone it only reads `adb devices`; it never installs, pushes
+// or changes anything there.
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { delimiter, join } from "node:path";
 import * as zlib from "node:zlib";
@@ -24,10 +25,13 @@ function which(cmd, env = process.env) {
   return null;
 }
 
+/** Where Go Pack unpacks Google's platform-tools when no package manager installs adb (no root needed). */
+export const LOCAL_TOOLS = join(homedir(), ".local/share/boar-gopack");
+
 export function findAdb(env = process.env) {
   const onPath = which("adb", env);
   if (onPath) return onPath;
-  const sdks = [env.ANDROID_HOME, env.ANDROID_SDK_ROOT, join(homedir(), "Android/Sdk"), join(homedir(), "Library/Android/sdk")];
+  const sdks = [env.ANDROID_HOME, env.ANDROID_SDK_ROOT, join(homedir(), "Android/Sdk"), join(homedir(), "Library/Android/sdk"), LOCAL_TOOLS];
   for (const s of sdks) if (s && existsSync(join(s, "platform-tools/adb"))) return join(s, "platform-tools/adb");
   return null;
 }
@@ -39,6 +43,61 @@ export function adbInstallHint(os = platform()) {
   return [zip];
 }
 
+/** Google's platform-tools zip for this OS. */
+export function platformToolsUrl(os = platform()) {
+  const name = os === "darwin" ? "darwin" : os === "win32" ? "windows" : "linux";
+  return `https://dl.google.com/android/repository/platform-tools-latest-${name}.zip`;
+}
+
+/** How to install adb here, most native first: [{ label, cmd: [argv] }], then the zip. */
+export function adbInstallPlans(os = platform(), env = process.env) {
+  const plans = [];
+  if (os === "darwin" && which("brew", env)) plans.push({ label: "Homebrew", cmd: ["brew", "install", "--cask", "android-platform-tools"] });
+  if (os === "linux") {
+    if (which("dnf", env)) plans.push({ label: "dnf", cmd: ["sudo", "dnf", "install", "-y", "android-tools"] });
+    else if (which("apt-get", env)) plans.push({ label: "apt", cmd: ["sudo", "apt-get", "install", "-y", "adb"] });
+    else if (which("pacman", env)) plans.push({ label: "pacman", cmd: ["sudo", "pacman", "-S", "--noconfirm", "android-tools"] });
+  }
+  return plans;
+}
+
+/** Downloads Google's platform-tools into [LOCAL_TOOLS] (no root): the path to adb, or null. */
+export async function installPlatformToolsZip({ os = platform(), dest = LOCAL_TOOLS, log = () => {} } = {}) {
+  const url = platformToolsUrl(os);
+  log(`downloading ${url}`);
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
+  mkdirSync(dest, { recursive: true });
+  const zip = join(dest, "platform-tools.zip");
+  writeFileSync(zip, Buffer.from(await res.arrayBuffer()));
+  rmSync(join(dest, "platform-tools"), { recursive: true, force: true });
+  // unzip where it exists; bsdtar (macOS, Windows 10+) reads zip files too.
+  const r = which("unzip") ? spawnSync("unzip", ["-q", "-o", zip, "-d", dest], { encoding: "utf8" })
+    : spawnSync("tar", ["-xf", zip, "-C", dest], { encoding: "utf8" });
+  rmSync(zip, { force: true });
+  if (r.status !== 0) throw new Error(`unpack failed: ${(r.stderr || "").trim()}`);
+  const adb = join(dest, "platform-tools", os === "win32" ? "adb.exe" : "adb");
+  return existsSync(adb) ? adb : null;
+}
+
+/** The steps that get a phone ready for `adb push`, for a person (Go Pack is user-facing). */
+export const USB_STEPS = [
+  "On the phone, open Settings › About phone and tap Build number 7 times (\"You are now a developer\").",
+  "Go to Settings › System › Developer options and turn on USB debugging.",
+  "Plug the phone into this computer with a USB cable (a data cable, not charge-only).",
+  "On the phone, tap Allow on \"Allow USB debugging?\" (tick \"Always allow from this computer\").",
+  "Run make setup again: the phone shows as ready.",
+];
+
+/** What a phone's `adb devices` state means for the person, or null when it's ready. */
+export function stateAdvice(state) {
+  if (state === "device") return null;
+  if (state === "unauthorized") return "waiting for you: tap Allow on the USB debugging prompt on the phone (unlock it if you don't see it)";
+  if (state === "offline") return "offline: unplug and plug the cable back in, or turn USB debugging off and on";
+  if (state === "no permissions" || state === "no") return "no permission to the USB device: on Linux, install the android-udev rules (or the android-tools package) and replug";
+  return `${state}: unplug and plug the cable back in`;
+}
+
 /** `adb devices` output → [{ serial, state }]. */
 export function parseAdbDevices(out) {
   // The daemon may print "* daemon started …" lines first: devices are the lines after the header.
@@ -48,10 +107,10 @@ export function parseAdbDevices(out) {
     .slice(at + 1)
     .map((l) => l.trim().split(/\s+/))
     .filter((f) => f.length >= 2 && f[0] && !f[0].startsWith("*"))
-    .map(([serial, state]) => ({ serial, state }));
+    .map(([serial, ...rest]) => ({ serial, state: rest.join(" ").startsWith("no permissions") ? "no permissions" : rest[0] }));
 }
 
-export function runSetup({ install = true, color = process.stdout.isTTY && !process.env.NO_COLOR } = {}) {
+export async function runSetup({ install = true, color = process.stdout.isTTY && !process.env.NO_COLOR } = {}) {
   const k = makeColors(color);
   const ok = (s) => console.log(`  ${k.green}✓${k.r} ${s}`);
   const warn = (s) => console.log(`  ${k.gold}!${k.r} ${s}`);
@@ -76,16 +135,37 @@ export function runSetup({ install = true, color = process.stdout.isTTY && !proc
     }
   }
 
-  const adb = findAdb();
+  let adb = findAdb();
+  // Missing: install it (adam, Dec 4: "Go Pack will have adb, set up during make setup"). A package manager when there
+  // is one and a person to type the password; otherwise Google's zip, unpacked for this user only.
+  if (!adb && install) {
+    warn("adb (Android platform-tools) not found: installing it, to copy packs to the phone over USB later");
+    for (const plan of process.stdin.isTTY ? adbInstallPlans() : []) {
+      info(`${plan.label}: ${plan.cmd.join(" ")}`);
+      const r = spawnSync(plan.cmd[0], plan.cmd.slice(1), { stdio: "inherit" });
+      if (r.status === 0 && (adb = findAdb())) break;
+      warn(`${plan.label} didn't install adb`);
+    }
+    if (!adb) {
+      try { adb = await installPlatformToolsZip({ log: info }); } catch (e) { warn(String(e.message ?? e)); }
+      if (adb) info(`installed in ${LOCAL_TOOLS}/platform-tools (add it to PATH to run adb yourself)`);
+    }
+  }
   if (adb) {
     const v = spawnSync(adb, ["version"], { encoding: "utf8" });
     ok(`adb: ${adb} (${(v.stdout ?? "").split("\n")[0].replace("Android Debug Bridge version ", "") || "version unknown"})`);
     const d = spawnSync(adb, ["devices"], { encoding: "utf8", timeout: 15000 });
     const devices = parseAdbDevices(d.stdout ?? "");
     const ready = devices.filter((x) => x.state === "device");
-    if (ready.length) ok(`phone connected: ${ready.map((x) => x.serial).join(", ")} (only checked; write→usb is coming soon)`);
-    else warn("no phone connected (fine for building; a phone is only for copying packs later)");
-    for (const x of devices.filter((x) => x.state !== "device")) info(`${x.serial}: ${x.state}${x.state === "unauthorized" ? " (accept the USB debugging prompt on the phone)" : ""}`);
+    if (ready.length) ok(`phone ready for USB: ${ready.map((x) => x.serial).join(", ")} (only checked; write→usb is coming soon)`);
+    for (const x of devices.filter((x) => x.state !== "device")) warn(`phone ${x.serial}: ${stateAdvice(x.state)}`);
+    if (!ready.length) {
+      warn(devices.length ? "phone not ready yet" : "no phone connected (fine for building; a phone is only for copying packs)");
+      if (!devices.length) {
+        info("to get a phone ready for USB:");
+        USB_STEPS.forEach((step, i) => info(`${i + 1}. ${step}`));
+      }
+    }
   } else {
     warn("adb (Android platform-tools) not found: not needed to build, needed later to copy packs to the phone");
     for (const h of adbInstallHint()) info(h);

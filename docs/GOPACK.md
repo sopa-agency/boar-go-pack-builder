@@ -13,10 +13,24 @@ make test
 
 ## make setup
 
-Checks Node (>= 22.15: zstd in `node:zlib`, `node:sqlite`), runs `npm install`, looks for
-Android platform-tools (`adb`) and prints how to install it when it's missing, and says
-whether a phone is connected (`adb devices` only: it never touches the phone). Then it lists
-the inputs it found (below). A phone is not needed to build.
+Checks Node (>= 22.15: zstd in `node:zlib`, `node:sqlite`) and runs `npm install`.
+
+**adb.** When Android platform-tools (`adb`) is missing, setup installs it: with Homebrew on a Mac, `dnf`, `apt-get` or
+`pacman` on Linux (it asks for your password), or else Google's platform-tools zip unpacked for your user only in
+`~/.local/share/boar-gopack/platform-tools` (no password needed). `make setup --no-install` skips it.
+
+**The phone.** Setup reads `adb devices` and says what to do next. It never changes anything on the phone.
+
+1. On the phone, open Settings › About phone and tap Build number 7 times.
+2. Settings › System › Developer options: turn on USB debugging.
+3. Plug the phone in with a USB data cable.
+4. Tap Allow on "Allow USB debugging?" (tick "Always allow from this computer").
+5. Run `make setup` again: the phone shows as ready.
+
+A phone that shows `unauthorized` is waiting for step 4; `offline` needs the cable replugged; `no permissions` on Linux
+needs the android-udev rules. A phone is not needed to build; it's for copying packs later (write→usb, coming soon).
+
+Then setup lists the inputs it found (below).
 
 ## The wizard
 

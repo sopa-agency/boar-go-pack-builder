@@ -38,7 +38,7 @@ node scripts/oracle-build.mjs --lang en      # all of English Wikipedia: ~30 min
 *Pack for off-grid.* Build your own Wikipedia pack from the terminal.
 
 ```bash
-make setup      # Node, npm install, adb, phone check
+make setup      # Node, npm install, adb (installed if missing), phone steps
 make start      # pick scope, language, depth; it names and builds the pack
 ```
 
