@@ -100,6 +100,10 @@ boar-pack-builder additions (whole-corpus packs, e.g. wiki-all-pt-full-r2):
   --embed-concurrency N   requests in flight, default 4
   --chunk-vecs            with --embed-server: embed every chunk into chunk_vecs; lead_vecs gets the lead chunk's vector
                           (the same text the lead path embeds)
+  --add-chunk-vecs        with --embed-server: add chunk_vecs to the existing --out pack and nothing else (no --shards):
+                          lead_vecs and every meta key stay as they are, apart from meta.vectors (how chunk_vecs were
+                          made, and the cosine of each GPU lead vector against the pack's stored lead_vecs). The pack's
+                          meta.embeddingModelSha256 must be --embedding-model's. Resumable
   --corpus NAME --scope NAME   name the pack by docs/NAMING.md: --out is then a directory and the file is
                           <corpus>-<scope>-<lang>-<depth>-<embed>.sqlite (meta.conventionName)`;
 
@@ -157,6 +161,7 @@ function options() {
       "embed-batch": { type: "string", default: "32" },
       "embed-concurrency": { type: "string", default: "4" },
       "chunk-vecs": { type: "boolean", default: false },
+      "add-chunk-vecs": { type: "boolean", default: false },
       corpus: { type: "string" },
       scope: { type: "string" },
       help: { type: "boolean", default: false },
@@ -164,7 +169,7 @@ function options() {
   });
   // "--shards A B C": parseArgs keeps A under --shards and B, C as positionals.
   values.shards = [...(values.shards ?? []), ...positionals];
-  if (values.help || !values.out || !values.shards.length) {
+  if (values.help || !values.out || (!values.shards.length && !values["add-chunk-vecs"])) {
     console.log(USAGE);
     process.exit(values.help ? 0 : 1);
   }
@@ -176,6 +181,7 @@ function options() {
   if (values["llama-embedding"] && !values["embedding-model"]) throw new Error("--llama-embedding goes with --embedding-model");
   if (values["embed-server"] && !values["embedding-model"]) throw new Error("--embed-server goes with --embedding-model");
   if (values["chunk-vecs"] && !values["embed-server"]) throw new Error("--chunk-vecs goes with --embed-server");
+  if (values["add-chunk-vecs"] && !values["embed-server"]) throw new Error("--add-chunk-vecs goes with --embed-server");
   if (Boolean(values.corpus) !== Boolean(values.scope)) throw new Error("--corpus and --scope go together");
   let out = values.out;
   let conventionName = null;
@@ -193,7 +199,8 @@ function options() {
     embedParallel: n("embed-parallel"),
     embedBatch: n("embed-batch"),
     embedConcurrency: n("embed-concurrency"),
-    chunkVecs: values["chunk-vecs"],
+    chunkVecs: values["chunk-vecs"] || values["add-chunk-vecs"],
+    addChunkVecs: values["add-chunk-vecs"],
     conventionName,
     lang: values.lang,
     wiki: LANGS[values.lang],
@@ -689,9 +696,14 @@ async function addLeadEmbeddings(db, opts) {
 async function addVectorsGpu(db, opts) {
   await useEmbeddingModel({ model: opts.embeddingModel });
   const dims = EMBEDDING_MODEL.dims ?? 384;
-  db.exec(`CREATE TABLE IF NOT EXISTS lead_vecs (article_id INTEGER PRIMARY KEY, scale REAL NOT NULL, vec BLOB NOT NULL);
+  // --add-chunk-vecs: lead_vecs stay the pack's own; each GPU lead vector is only compared with the stored one.
+  const keepLeads = Boolean(opts.addChunkVecs);
+  db.exec(`${keepLeads ? "" : "CREATE TABLE IF NOT EXISTS lead_vecs (article_id INTEGER PRIMARY KEY, scale REAL NOT NULL, vec BLOB NOT NULL);"}
            ${opts.chunkVecs ? "CREATE TABLE IF NOT EXISTS chunk_vecs (chunk_id INTEGER PRIMARY KEY, scale REAL NOT NULL, vec BLOB NOT NULL);" : ""}`);
-  const insLead = db.prepare("INSERT OR REPLACE INTO lead_vecs VALUES (?, ?, ?)");
+  const hasLeadTable = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'lead_vecs'").get());
+  const insLead = keepLeads ? null : db.prepare("INSERT OR REPLACE INTO lead_vecs VALUES (?, ?, ?)");
+  const storedLead = keepLeads && hasLeadTable ? db.prepare("SELECT vec FROM lead_vecs WHERE article_id = ?") : null;
+  const leadCos = [];
   const insChunk = opts.chunkVecs ? db.prepare("INSERT OR REPLACE INTO chunk_vecs VALUES (?, ?, ?)") : null;
   const total = opts.chunkVecs
     ? db.prepare("SELECT COUNT(*) AS n FROM chunks").get().n
@@ -777,7 +789,11 @@ async function addVectorsGpu(db, opts) {
       group.forEach((g, i) => {
         const v = Buffer.from(data.buffer, data.byteOffset + i * dims, dims);
         if (insChunk) insChunk.run(g.chunkId, scales[i], v);
-        if (g.articleId !== null) (insLead.run(g.articleId, scales[i], v), leads++);
+        if (g.articleId !== null && insLead) (insLead.run(g.articleId, scales[i], v), leads++);
+        if (g.articleId !== null && storedLead) {
+          const s = storedLead.get(g.articleId);
+          if (s) (leadCos.push(int8Cosine(v, s.vec)), leads++);
+        }
       });
       db.exec("COMMIT");
       done += group.length;
@@ -799,10 +815,52 @@ async function addVectorsGpu(db, opts) {
     model: opts.embeddingModel.split("/").pop(),
     text: "title + newline + chunk, first 1200 chars (the CPU reference path's text)",
     encoding: "int8, scale = max|x|/127 (quantizeInt8)",
-    leadVecs: db.prepare("SELECT COUNT(*) AS n FROM lead_vecs").get().n,
+    leadVecs: hasLeadTable || !keepLeads ? db.prepare("SELECT COUNT(*) AS n FROM lead_vecs").get().n : 0,
     chunkVecs: opts.chunkVecs ? db.prepare("SELECT COUNT(*) AS n FROM chunk_vecs").get().n : 0,
+    ...(keepLeads ? { leadVecsKept: true, leadCheck: cosineStats(leadCos) } : {}),
     lastRunSeconds: seconds,
   };
+}
+
+/** Cosine of two int8 vectors (scales cancel). */
+function int8Cosine(a, b) {
+  const x = new Int8Array(a.buffer, a.byteOffset, a.length);
+  const y = new Int8Array(b.buffer, b.byteOffset, b.length);
+  let d = 0, nx = 0, ny = 0;
+  for (let k = 0; k < x.length; k++) (d += x[k] * y[k], nx += x[k] * x[k], ny += y[k] * y[k]);
+  return nx && ny ? d / Math.sqrt(nx * ny) : 0;
+}
+
+function cosineStats(xs) {
+  if (!xs.length) return { n: 0 };
+  const s = [...xs].sort((a, b) => a - b);
+  const r = (x) => Math.round(x * 1e6) / 1e6;
+  return { n: s.length, mean: r(s.reduce((a, x) => a + x, 0) / s.length), min: r(s[0]), p01: r(s[Math.floor(s.length * 0.01)]), median: r(s[Math.floor(s.length / 2)]) };
+}
+
+/**
+ * --add-chunk-vecs: chunk_vecs added to a finished pack. Nothing else in the file changes: not its text, index or
+ * lead_vecs, and of meta only the key `vectors` (how chunk_vecs were made) is written.
+ */
+async function addChunkVecsOnly(opts) {
+  const t0 = Date.now();
+  if (!existsSync(opts.out)) throw new Error(`${opts.out} not found (--add-chunk-vecs adds to an existing pack)`);
+  const db = new DatabaseSync(opts.out);
+  const meta = Object.fromEntries(db.prepare("SELECT key, value FROM meta").all().map((r) => [r.key, r.value]));
+  if (meta.format !== "boar-knowledge-pack" || meta.formatVersion !== "2") throw new Error(`${opts.out} is not a format-2 pack`);
+  await useEmbeddingModel({ model: opts.embeddingModel });
+  if (meta.embeddingModelSha256 !== EMBEDDING_MODEL.sha256) {
+    throw new Error(`${opts.out} was embedded with ${meta.embeddingModelSha256 || "no model"}, not ${opts.embeddingModel} (${EMBEDDING_MODEL.sha256})`);
+  }
+  if (Number(meta.dims ?? 384) !== (EMBEDDING_MODEL.dims ?? 384)) throw new Error(`meta.dims ${meta.dims} ≠ ${EMBEDDING_MODEL.dims ?? 384}`);
+  const vectors = await addVectorsGpu(db, opts);
+  db.prepare("INSERT OR REPLACE INTO meta VALUES ('vectors', ?)").run(JSON.stringify(vectors));
+  const chunks = db.prepare("SELECT COUNT(*) AS n FROM chunks").get().n;
+  db.close();
+  if (vectors.chunkVecs !== chunks) throw new Error(`chunk_vecs has ${vectors.chunkVecs} rows, chunks ${chunks}`);
+  const summary = { file: opts.out, sizeBytes: statSync(opts.out).size, sha256: await sha256File(opts.out), chunks, vectors, buildSeconds: Math.round((Date.now() - t0) / 1000) };
+  writeFileSync(`${opts.out}.json`, `${JSON.stringify(summary, null, 2)}\n`);
+  console.log(JSON.stringify(summary, null, 2));
 }
 
 /** meta.sources / meta.license / meta.manifestSha256 from a topic pack's manifest. */
@@ -834,6 +892,7 @@ function tableBytes(db) {
 
 async function main() {
   const opts = options();
+  if (opts.addChunkVecs) return addChunkVecsOnly(opts);
   const t0 = Date.now();
   const views = opts.pageviews ? loadPageviews(opts.pageviews, opts.pageviewDays) : null;
   let fullIds = null;
