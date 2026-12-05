@@ -97,6 +97,8 @@ boar-pack-builder additions (whole-corpus packs, e.g. wiki-all-pt-full-r2):
   --embed-port N          default 18291
   --embed-parallel N      server slots, default 2
   --embed-batch N         texts per request, default 32
+  --embed-ubatch N        the server's -b/-ub (tokens per GPU batch; a text must fit in one), default 4096; 1024 needs
+                          about a quarter of the GPU memory
   --embed-concurrency N   requests in flight, default 4
   --chunk-vecs            with --embed-server: embed every chunk into chunk_vecs; lead_vecs gets the lead chunk's vector
                           (the same text the lead path embeds)
@@ -159,6 +161,7 @@ function options() {
       "embed-port": { type: "string", default: "18291" },
       "embed-parallel": { type: "string", default: "2" },
       "embed-batch": { type: "string", default: "32" },
+      "embed-ubatch": { type: "string", default: "4096" },
       "embed-concurrency": { type: "string", default: "4" },
       "chunk-vecs": { type: "boolean", default: false },
       "add-chunk-vecs": { type: "boolean", default: false },
@@ -198,6 +201,7 @@ function options() {
     embedPort: n("embed-port"),
     embedParallel: n("embed-parallel"),
     embedBatch: n("embed-batch"),
+    embedUbatch: n("embed-ubatch"),
     embedConcurrency: n("embed-concurrency"),
     chunkVecs: values["chunk-vecs"] || values["add-chunk-vecs"],
     addChunkVecs: values["add-chunk-vecs"],
@@ -716,7 +720,7 @@ async function addVectorsGpu(db, opts) {
     : db.prepare("SELECT COUNT(*) AS n FROM lead_vecs").get().n;
   log(`GPU vectors (${opts.chunkVecs ? "every chunk + leads" : "leads"}): ${already} of ${total} written, resuming after id ${after}`);
   const srv = await startEmbedServer({
-    bin: opts.embedServer, model: opts.embeddingModel, port: opts.embedPort, parallel: opts.embedParallel, log,
+    bin: opts.embedServer, model: opts.embeddingModel, port: opts.embedPort, parallel: opts.embedParallel, batch: opts.embedUbatch, log,
   });
   const block = db.prepare("SELECT zdata FROM blocks WHERE id = ?");
   const firstTwo = db.prepare("SELECT id, start, end FROM chunks WHERE article_id = ? ORDER BY id LIMIT 2");
