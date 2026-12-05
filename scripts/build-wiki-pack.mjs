@@ -38,7 +38,7 @@ import { asyncBufferFromFile, parquetMetadataAsync, parquetReadObjects } from "h
 import { compressors } from "hyparquet-compressors";
 import { capText, chunkArticle, remainderText, cleanWikivoyage, infoboxText, isTable, leadChunkIndex, leadOf, parseDumpPage, parseIndexLine, parseRedirectRows, normalizeUrl } from "./lib/wiki-pack-lib.mjs";
 import { quantizeInt8 } from "./lib/knowledge-pack-lib.mjs";
-import { EMBEDDING_MODEL, embedChunks, ensureEmbeddingModel, sha256File, useEmbeddingModel } from "./lib/embedding.mjs";
+import { EMBEDDING_MODEL, changedByEscapes, embedChunks, ensureEmbeddingModel, sha256File, useEmbeddingModel } from "./lib/embedding.mjs";
 import { embedAll, referenceText, startEmbedServer } from "./lib/embed-server.mjs";
 import { depthOf, packName } from "./lib/oracle-lib.mjs";
 import { fileURLToPath } from "node:url";
@@ -106,6 +106,10 @@ boar-pack-builder additions (whole-corpus packs, e.g. wiki-all-pt-full-r2):
                           lead_vecs and every meta key stay as they are, apart from meta.vectors (how chunk_vecs were
                           made, and the cosine of each GPU lead vector against the pack's stored lead_vecs). The pack's
                           meta.embeddingModelSha256 must be --embedding-model's. Resumable
+  --refresh-escaped-leads with --embedding-model and --llama-embedding: in the existing --out pack (no --shards), embed
+                          again, on the CPU path with --no-escape, the lead_vecs of the articles whose lead text has a
+                          backslash escape llama-embedding used to process (\\theta was embedded as a tab and "heta").
+                          Only those lead_vecs rows change, and of meta only meta.vectors.escapedLeadsRefreshed is added
   --corpus NAME --scope NAME   name the pack by docs/NAMING.md: --out is then a directory and the file is
                           <corpus>-<scope>-<lang>-<depth>-<embed>.sqlite (meta.conventionName)`;
 
@@ -165,6 +169,7 @@ function options() {
       "embed-concurrency": { type: "string", default: "4" },
       "chunk-vecs": { type: "boolean", default: false },
       "add-chunk-vecs": { type: "boolean", default: false },
+      "refresh-escaped-leads": { type: "boolean", default: false },
       corpus: { type: "string" },
       scope: { type: "string" },
       help: { type: "boolean", default: false },
@@ -172,7 +177,7 @@ function options() {
   });
   // "--shards A B C": parseArgs keeps A under --shards and B, C as positionals.
   values.shards = [...(values.shards ?? []), ...positionals];
-  if (values.help || !values.out || (!values.shards.length && !values["add-chunk-vecs"])) {
+  if (values.help || !values.out || (!values.shards.length && !values["add-chunk-vecs"] && !values["refresh-escaped-leads"])) {
     console.log(USAGE);
     process.exit(values.help ? 0 : 1);
   }
@@ -185,6 +190,7 @@ function options() {
   if (values["embed-server"] && !values["embedding-model"]) throw new Error("--embed-server goes with --embedding-model");
   if (values["chunk-vecs"] && !values["embed-server"]) throw new Error("--chunk-vecs goes with --embed-server");
   if (values["add-chunk-vecs"] && !values["embed-server"]) throw new Error("--add-chunk-vecs goes with --embed-server");
+  if (values["refresh-escaped-leads"] && !values["llama-embedding"]) throw new Error("--refresh-escaped-leads goes with --embedding-model and --llama-embedding");
   if (Boolean(values.corpus) !== Boolean(values.scope)) throw new Error("--corpus and --scope go together");
   let out = values.out;
   let conventionName = null;
@@ -205,6 +211,7 @@ function options() {
     embedConcurrency: n("embed-concurrency"),
     chunkVecs: values["chunk-vecs"] || values["add-chunk-vecs"],
     addChunkVecs: values["add-chunk-vecs"],
+    refreshEscapedLeads: values["refresh-escaped-leads"],
     conventionName,
     lang: values.lang,
     wiki: LANGS[values.lang],
@@ -867,6 +874,80 @@ async function addChunkVecsOnly(opts) {
   console.log(JSON.stringify(summary, null, 2));
 }
 
+/**
+ * --refresh-escaped-leads: the CPU builder ran llama-embedding without --no-escape, so a lead with "\theta", "\n" or "\\"
+ * was embedded with the escape applied. This embeds those leads again (same text, same CPU path, now with --no-escape,
+ * same int8 encoding) and rewrites only their lead_vecs rows, in place. Nothing else in the file changes, apart from
+ * meta.vectors.escapedLeadsRefreshed (how many, how, and the cosine of each new vector to the old one).
+ */
+async function refreshEscapedLeads(opts) {
+  const t0 = Date.now();
+  if (!existsSync(opts.out)) throw new Error(`${opts.out} not found (--refresh-escaped-leads changes an existing pack)`);
+  const db = new DatabaseSync(opts.out);
+  const meta = Object.fromEntries(db.prepare("SELECT key, value FROM meta").all().map((r) => [r.key, r.value]));
+  if (meta.format !== "boar-knowledge-pack" || meta.formatVersion !== "2") throw new Error(`${opts.out} is not a format-2 pack`);
+  await useEmbeddingModel({ model: opts.embeddingModel, llamaBin: opts.llamaEmbedding });
+  if (meta.embeddingModelSha256 !== EMBEDDING_MODEL.sha256) {
+    throw new Error(`${opts.out} was embedded with ${meta.embeddingModelSha256 || "no model"}, not ${opts.embeddingModel} (${EMBEDDING_MODEL.sha256})`);
+  }
+  const dims = EMBEDDING_MODEL.dims ?? 384;
+  if (Number(meta.dims ?? 384) !== dims) throw new Error(`meta.dims ${meta.dims} ≠ ${dims}`);
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'lead_vecs'").get()) throw new Error(`${opts.out} has no lead_vecs`);
+  const stored = db.prepare("SELECT vec FROM lead_vecs WHERE article_id = ?");
+  // The leads addLeadEmbeddings embedded (same batches, same text), kept when the text has a processed escape.
+  const affected = [];
+  const old = [];
+  let seen = 0;
+  for (const batch of leadBatches(db, 50000, 0, opts.wiki.source)) {
+    for (const l of batch) {
+      const s = stored.get(l.articleId);
+      if (!s) continue;
+      seen++;
+      if (changedByEscapes(referenceText(l.title, l.body))) (affected.push(l), old.push(Buffer.from(s.vec)));
+    }
+  }
+  const total = db.prepare("SELECT COUNT(*) AS n FROM lead_vecs").get().n;
+  if (seen !== total) throw new Error(`found the lead text of ${seen} of ${total} lead_vecs rows; nothing changed`);
+  log(`--refresh-escaped-leads: ${affected.length} of ${total} leads have a processed escape`);
+  if (!affected.length) {
+    // Nothing to fix: the file isn't written at all (not even meta), so it stays byte for byte as it was.
+    db.close();
+    console.log(JSON.stringify({ file: opts.out, leads: 0, of: total, unchanged: true }, null, 2));
+    return;
+  }
+  const cos = [];
+  {
+    const cache = `${opts.out}.escaped-leads-${EMBEDDING_MODEL.sha256.slice(0, 12)}-${affected.length}.f32`;
+    const { data, scales } = quantizeInt8(await embedChunks(affected, cache, opts.embedThreads), dims);
+    const upd = db.prepare("UPDATE lead_vecs SET scale = ?, vec = ? WHERE article_id = ?");
+    db.exec("BEGIN");
+    affected.forEach((l, i) => {
+      const v = Buffer.from(data.buffer, data.byteOffset + i * dims, dims);
+      upd.run(scales[i], v, l.articleId);
+      cos.push(int8Cosine(v, old[i]));
+    });
+    db.exec("COMMIT");
+    rmSync(cache, { force: true });
+  }
+  const vectors = meta.vectors ? JSON.parse(meta.vectors) : {};
+  vectors.escapedLeadsRefreshed = {
+    embedder: `llama-embedding --no-escape (CPU) ${opts.llamaEmbedding}`,
+    rule: "lead text (title + newline + lead chunk, 1200 chars) changed by llama.cpp string_process_escapes",
+    leads: affected.length,
+    of: total,
+    cosineToOld: cosineStats(cos),
+    at: new Date().toISOString(),
+  };
+  db.prepare("INSERT OR REPLACE INTO meta VALUES ('vectors', ?)").run(JSON.stringify(vectors));
+  db.close();
+  const summaryFile = `${opts.out}.json`;
+  const summary = existsSync(summaryFile) ? JSON.parse(readFileSync(summaryFile, "utf8")) : { file: opts.out };
+  Object.assign(summary, { sizeBytes: statSync(opts.out).size, sha256: await sha256File(opts.out), vectors });
+  summary.escapedLeadsRefreshed = { articleIds: affected.map((l) => l.articleId), seconds: Math.round((Date.now() - t0) / 1000) };
+  writeFileSync(summaryFile, `${JSON.stringify(summary, null, 2)}\n`);
+  console.log(JSON.stringify({ file: opts.out, sha256: summary.sha256, sizeBytes: summary.sizeBytes, ...vectors.escapedLeadsRefreshed }, null, 2));
+}
+
 /** meta.sources / meta.license / meta.manifestSha256 from a topic pack's manifest. */
 function manifestMeta(path) {
   const raw = readFileSync(path);
@@ -897,6 +978,7 @@ function tableBytes(db) {
 async function main() {
   const opts = options();
   if (opts.addChunkVecs) return addChunkVecsOnly(opts);
+  if (opts.refreshEscapedLeads) return refreshEscapedLeads(opts);
   const t0 = Date.now();
   const views = opts.pageviews ? loadPageviews(opts.pageviews, opts.pageviewDays) : null;
   let fullIds = null;
