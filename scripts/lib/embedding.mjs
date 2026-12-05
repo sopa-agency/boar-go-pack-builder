@@ -75,7 +75,7 @@ function llamaEmbedding(bin, model, texts, threads) {
   const file = join(tmpdir(), `boar-embed-${process.pid}-${Math.random().toString(36).slice(2)}.txt`);
   // The separator must not occur in a text, and a text must not be empty.
   writeFileSync(file, texts.map((t) => t.replaceAll(LLAMA_SEP, "\n").trim() || ".").join(LLAMA_SEP));
-  const args = ["-m", model, "-f", file, "--embd-separator", LLAMA_SEP, "--embd-normalize", "2", "--embd-output-format", "json",
+  const args = ["-m", model, "-f", file, "--no-escape", "--embd-separator", LLAMA_SEP, "--embd-normalize", "2", "--embd-output-format", "json",
     "-c", "512", "-b", "2048", "-ub", "2048", "-t", String(threads)];
   return new Promise((ok, fail) => execFile(bin, args, { maxBuffer: 1 << 30 }, (err, stdout, stderr) => {
     rmSync(file, { force: true });
