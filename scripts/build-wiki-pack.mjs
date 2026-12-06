@@ -36,7 +36,7 @@ import { constants as zc, createGunzip, zstdCompressSync, zstdDecompressSync } f
 import { parseArgs } from "node:util";
 import { asyncBufferFromFile, parquetMetadataAsync, parquetReadObjects } from "hyparquet";
 import { compressors } from "hyparquet-compressors";
-import { capText, chunkArticle, remainderText, cleanWikivoyage, infoboxText, isTable, leadChunkIndex, leadOf, parseDumpPage, parseIndexLine, parseRedirectRows, normalizeUrl } from "./lib/wiki-pack-lib.mjs";
+import { vectorsStay, capText, chunkArticle, remainderText, cleanWikivoyage, infoboxText, isTable, leadChunkIndex, leadOf, parseDumpPage, parseIndexLine, parseRedirectRows, normalizeUrl } from "./lib/wiki-pack-lib.mjs";
 import { quantizeInt8 } from "./lib/knowledge-pack-lib.mjs";
 import { EMBEDDING_MODEL, changedByEscapes, embedChunks, ensureEmbeddingModel, sha256File, useEmbeddingModel } from "./lib/embedding.mjs";
 import { embedAll, referenceText, startEmbedServer } from "./lib/embed-server.mjs";
@@ -994,9 +994,18 @@ async function main() {
   if (opts.embedOnly) {
     // Pick up a pack whose text, redirects and index are already written.
     const db = new DatabaseSync(opts.out);
-    if (!opts.embed) {
-      const m = Object.fromEntries(db.prepare("SELECT key, value FROM meta").all().map((r) => [r.key, r.value]));
-      kept = { sha: m.embeddingModelSha256 ?? "", dims: Number(m.dims ?? 384) };
+    const m = Object.fromEntries(db.prepare("SELECT key, value FROM meta").all().map((r) => [r.key, r.value]));
+    if (!opts.embed) kept = { sha: m.embeddingModelSha256 ?? "", dims: Number(m.dims ?? 384) };
+    // Embedding again with another model: the old model's vectors go first. chunk_vecs would otherwise look current
+    // to the app (PassageRerank), and the GPU path resumes after the last id written, keeping old rows.
+    if (opts.embed) {
+      const runSha = opts.embeddingModel ? await sha256File(opts.embeddingModel) : EMBEDDING_MODEL.sha256;
+      if (!vectorsStay(m.embeddingModelSha256, runSha)) {
+        const had = (t) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = ?").get(t));
+        const gone = ["chunk_vecs", "lead_vecs"].filter(had);
+        for (const t of gone) db.exec(`DROP TABLE ${t}`);
+        if (gone.length) log(`${gone.join(", ")} dropped: made by ${m.embeddingModelSha256?.slice(0, 12) || "no model"}, this run embeds with ${runSha.slice(0, 12)}`);
+      }
     }
     // With --no-embed this only rewrites the metadata and keeps existing embeddings.
     db.exec(`PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; ${opts.embed && !opts.embedServer ? "DROP TABLE IF EXISTS lead_vecs;" : ""} DELETE FROM meta;`);

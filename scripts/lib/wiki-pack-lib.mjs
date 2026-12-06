@@ -379,3 +379,11 @@ export function parsePageviewLine(line) {
   if (!Number.isInteger(pageId) || pageId <= 0 || !Number.isFinite(views)) return null;
   return { pageId, title: parts.slice(1, parts.length - 4).join(" ").replace(/_/g, " "), views };
 }
+
+/**
+ * --embed-only: a pack's vectors (lead_vecs, chunk_vecs) stay only when this run embeds with the model that made them
+ * (meta.embeddingModelSha256). Another model's vectors would look current next to the new ones.
+ */
+export function vectorsStay(storedSha, runSha) {
+  return !!storedSha && storedSha === runSha;
+}
