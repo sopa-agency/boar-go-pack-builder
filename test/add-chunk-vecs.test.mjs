@@ -7,12 +7,13 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import * as zlib from "node:zlib";
 import { referenceText } from "../scripts/lib/embed-server.mjs";
 import { fakeVector } from "./fixtures/fake-llama-server.mjs";
 
-const ROOT = new URL("..", import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const BUILD = join(ROOT, "scripts/build-wiki-pack.mjs");
 const FAKE = join(ROOT, "test/fixtures/fake-llama-server.mjs");
 const zstd = Boolean(zlib.zstdDecompressSync);
