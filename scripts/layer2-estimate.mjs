@@ -82,7 +82,7 @@ const embed = (texts, threads) =>
   new Promise((ok, fail) => {
     const file = join(tmpdir(), `oracle-l2-${process.pid}-${Math.random().toString(36).slice(2)}.txt`);
     writeFileSync(file, texts.map((x) => x.replaceAll(SEP, "\n").trim() || ".").join(SEP));
-    const args = ["-m", values.model, "-f", file, "--embd-separator", SEP, "--embd-normalize", "2", "--embd-output-format", "json", "-c", "512", "-b", "2048", "-ub", "2048", "-t", String(threads), "-ngl", "0"];
+    const args = ["-m", values.model, "-f", file, "--no-escape", "--embd-separator", SEP, "--embd-normalize", "2", "--embd-output-format", "json", "-c", "512", "-b", "2048", "-ub", "2048", "-t", String(threads), "-ngl", "0"];
     execFile(values["llama-embedding"], args, { maxBuffer: 1 << 30 }, (err, stdout, stderr) => {
       rmSync(file, { force: true });
       if (err) return fail(new Error(stderr.split("\n").slice(-4).join(" | ")));

@@ -36,9 +36,9 @@ import { constants as zc, createGunzip, zstdCompressSync, zstdDecompressSync } f
 import { parseArgs } from "node:util";
 import { asyncBufferFromFile, parquetMetadataAsync, parquetReadObjects } from "hyparquet";
 import { compressors } from "hyparquet-compressors";
-import { capText, chunkArticle, remainderText, cleanWikivoyage, infoboxText, isTable, leadChunkIndex, leadOf, parseDumpPage, parseIndexLine, parseRedirectRows, normalizeUrl } from "./lib/wiki-pack-lib.mjs";
+import { vectorsStay, capText, chunkArticle, remainderText, cleanWikivoyage, infoboxText, isTable, leadChunkIndex, leadOf, parseDumpPage, parseIndexLine, parseRedirectRows, normalizeUrl } from "./lib/wiki-pack-lib.mjs";
 import { quantizeInt8 } from "./lib/knowledge-pack-lib.mjs";
-import { EMBEDDING_MODEL, embedChunks, ensureEmbeddingModel, sha256File, useEmbeddingModel } from "./lib/embedding.mjs";
+import { EMBEDDING_MODEL, changedByEscapes, embedChunks, ensureEmbeddingModel, sha256File, useEmbeddingModel } from "./lib/embedding.mjs";
 import { embedAll, referenceText, startEmbedServer } from "./lib/embed-server.mjs";
 import { depthOf, packName } from "./lib/oracle-lib.mjs";
 import { fileURLToPath } from "node:url";
@@ -97,9 +97,19 @@ boar-pack-builder additions (whole-corpus packs, e.g. wiki-all-pt-full-r2):
   --embed-port N          default 18291
   --embed-parallel N      server slots, default 2
   --embed-batch N         texts per request, default 32
+  --embed-ubatch N        the server's -b/-ub (tokens per GPU batch; a text must fit in one), default 4096; 1024 needs
+                          about a quarter of the GPU memory
   --embed-concurrency N   requests in flight, default 4
   --chunk-vecs            with --embed-server: embed every chunk into chunk_vecs; lead_vecs gets the lead chunk's vector
                           (the same text the lead path embeds)
+  --add-chunk-vecs        with --embed-server: add chunk_vecs to the existing --out pack and nothing else (no --shards):
+                          lead_vecs and every meta key stay as they are, apart from meta.vectors (how chunk_vecs were
+                          made, and the cosine of each GPU lead vector against the pack's stored lead_vecs). The pack's
+                          meta.embeddingModelSha256 must be --embedding-model's. Resumable
+  --refresh-escaped-leads with --embedding-model and --llama-embedding: in the existing --out pack (no --shards), embed
+                          again, on the CPU path with --no-escape, the lead_vecs of the articles whose lead text has a
+                          backslash escape llama-embedding used to process (\\theta was embedded as a tab and "heta").
+                          Only those lead_vecs rows change, and of meta only meta.vectors.escapedLeadsRefreshed is added
   --corpus NAME --scope NAME   name the pack by docs/NAMING.md: --out is then a directory and the file is
                           <corpus>-<scope>-<lang>-<depth>-<embed>.sqlite (meta.conventionName)`;
 
@@ -155,8 +165,11 @@ function options() {
       "embed-port": { type: "string", default: "18291" },
       "embed-parallel": { type: "string", default: "2" },
       "embed-batch": { type: "string", default: "32" },
+      "embed-ubatch": { type: "string", default: "4096" },
       "embed-concurrency": { type: "string", default: "4" },
       "chunk-vecs": { type: "boolean", default: false },
+      "add-chunk-vecs": { type: "boolean", default: false },
+      "refresh-escaped-leads": { type: "boolean", default: false },
       corpus: { type: "string" },
       scope: { type: "string" },
       help: { type: "boolean", default: false },
@@ -164,7 +177,7 @@ function options() {
   });
   // "--shards A B C": parseArgs keeps A under --shards and B, C as positionals.
   values.shards = [...(values.shards ?? []), ...positionals];
-  if (values.help || !values.out || !values.shards.length) {
+  if (values.help || !values.out || (!values.shards.length && !values["add-chunk-vecs"] && !values["refresh-escaped-leads"])) {
     console.log(USAGE);
     process.exit(values.help ? 0 : 1);
   }
@@ -176,6 +189,8 @@ function options() {
   if (values["llama-embedding"] && !values["embedding-model"]) throw new Error("--llama-embedding goes with --embedding-model");
   if (values["embed-server"] && !values["embedding-model"]) throw new Error("--embed-server goes with --embedding-model");
   if (values["chunk-vecs"] && !values["embed-server"]) throw new Error("--chunk-vecs goes with --embed-server");
+  if (values["add-chunk-vecs"] && !values["embed-server"]) throw new Error("--add-chunk-vecs goes with --embed-server");
+  if (values["refresh-escaped-leads"] && !values["llama-embedding"]) throw new Error("--refresh-escaped-leads goes with --embedding-model and --llama-embedding");
   if (Boolean(values.corpus) !== Boolean(values.scope)) throw new Error("--corpus and --scope go together");
   let out = values.out;
   let conventionName = null;
@@ -192,8 +207,11 @@ function options() {
     embedPort: n("embed-port"),
     embedParallel: n("embed-parallel"),
     embedBatch: n("embed-batch"),
+    embedUbatch: n("embed-ubatch"),
     embedConcurrency: n("embed-concurrency"),
-    chunkVecs: values["chunk-vecs"],
+    chunkVecs: values["chunk-vecs"] || values["add-chunk-vecs"],
+    addChunkVecs: values["add-chunk-vecs"],
+    refreshEscapedLeads: values["refresh-escaped-leads"],
     conventionName,
     lang: values.lang,
     wiki: LANGS[values.lang],
@@ -666,8 +684,9 @@ async function addLeadEmbeddings(db, opts) {
     }
     db.exec("COMMIT");
     if (leads.length) {
-      // The model's SHA is in the name: vectors cached by another model are never reused.
-      const cache = `${opts.out}.leads-${EMBEDDING_MODEL.sha256.slice(0, 12)}-${n}-${leads.length}.f32`;
+      // The model's SHA is in the name: vectors cached by another model are never reused. "ne": embedded with
+      // --no-escape, so a cache from before it (escapes processed) is never reused either.
+      const cache = `${opts.out}.leads-ne-${EMBEDDING_MODEL.sha256.slice(0, 12)}-${n}-${leads.length}.f32`;
       caches.push(cache);
       const { data, scales } = quantizeInt8(await embedChunks(leads, cache, opts.embedThreads), dims);
       db.exec("BEGIN");
@@ -689,9 +708,14 @@ async function addLeadEmbeddings(db, opts) {
 async function addVectorsGpu(db, opts) {
   await useEmbeddingModel({ model: opts.embeddingModel });
   const dims = EMBEDDING_MODEL.dims ?? 384;
-  db.exec(`CREATE TABLE IF NOT EXISTS lead_vecs (article_id INTEGER PRIMARY KEY, scale REAL NOT NULL, vec BLOB NOT NULL);
+  // --add-chunk-vecs: lead_vecs stay the pack's own; each GPU lead vector is only compared with the stored one.
+  const keepLeads = Boolean(opts.addChunkVecs);
+  db.exec(`${keepLeads ? "" : "CREATE TABLE IF NOT EXISTS lead_vecs (article_id INTEGER PRIMARY KEY, scale REAL NOT NULL, vec BLOB NOT NULL);"}
            ${opts.chunkVecs ? "CREATE TABLE IF NOT EXISTS chunk_vecs (chunk_id INTEGER PRIMARY KEY, scale REAL NOT NULL, vec BLOB NOT NULL);" : ""}`);
-  const insLead = db.prepare("INSERT OR REPLACE INTO lead_vecs VALUES (?, ?, ?)");
+  const hasLeadTable = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'lead_vecs'").get());
+  const insLead = keepLeads ? null : db.prepare("INSERT OR REPLACE INTO lead_vecs VALUES (?, ?, ?)");
+  const storedLead = keepLeads && hasLeadTable ? db.prepare("SELECT vec FROM lead_vecs WHERE article_id = ?") : null;
+  const leadCos = [];
   const insChunk = opts.chunkVecs ? db.prepare("INSERT OR REPLACE INTO chunk_vecs VALUES (?, ?, ?)") : null;
   const total = opts.chunkVecs
     ? db.prepare("SELECT COUNT(*) AS n FROM chunks").get().n
@@ -704,7 +728,7 @@ async function addVectorsGpu(db, opts) {
     : db.prepare("SELECT COUNT(*) AS n FROM lead_vecs").get().n;
   log(`GPU vectors (${opts.chunkVecs ? "every chunk + leads" : "leads"}): ${already} of ${total} written, resuming after id ${after}`);
   const srv = await startEmbedServer({
-    bin: opts.embedServer, model: opts.embeddingModel, port: opts.embedPort, parallel: opts.embedParallel, log,
+    bin: opts.embedServer, model: opts.embeddingModel, port: opts.embedPort, parallel: opts.embedParallel, batch: opts.embedUbatch, log,
   });
   const block = db.prepare("SELECT zdata FROM blocks WHERE id = ?");
   const firstTwo = db.prepare("SELECT id, start, end FROM chunks WHERE article_id = ? ORDER BY id LIMIT 2");
@@ -777,7 +801,11 @@ async function addVectorsGpu(db, opts) {
       group.forEach((g, i) => {
         const v = Buffer.from(data.buffer, data.byteOffset + i * dims, dims);
         if (insChunk) insChunk.run(g.chunkId, scales[i], v);
-        if (g.articleId !== null) (insLead.run(g.articleId, scales[i], v), leads++);
+        if (g.articleId !== null && insLead) (insLead.run(g.articleId, scales[i], v), leads++);
+        if (g.articleId !== null && storedLead) {
+          const s = storedLead.get(g.articleId);
+          if (s) (leadCos.push(int8Cosine(v, s.vec)), leads++);
+        }
       });
       db.exec("COMMIT");
       done += group.length;
@@ -799,10 +827,126 @@ async function addVectorsGpu(db, opts) {
     model: opts.embeddingModel.split("/").pop(),
     text: "title + newline + chunk, first 1200 chars (the CPU reference path's text)",
     encoding: "int8, scale = max|x|/127 (quantizeInt8)",
-    leadVecs: db.prepare("SELECT COUNT(*) AS n FROM lead_vecs").get().n,
+    leadVecs: hasLeadTable || !keepLeads ? db.prepare("SELECT COUNT(*) AS n FROM lead_vecs").get().n : 0,
     chunkVecs: opts.chunkVecs ? db.prepare("SELECT COUNT(*) AS n FROM chunk_vecs").get().n : 0,
+    ...(keepLeads ? { leadVecsKept: true, leadCheck: cosineStats(leadCos) } : {}),
     lastRunSeconds: seconds,
   };
+}
+
+/** Cosine of two int8 vectors (scales cancel). */
+function int8Cosine(a, b) {
+  const x = new Int8Array(a.buffer, a.byteOffset, a.length);
+  const y = new Int8Array(b.buffer, b.byteOffset, b.length);
+  let d = 0, nx = 0, ny = 0;
+  for (let k = 0; k < x.length; k++) (d += x[k] * y[k], nx += x[k] * x[k], ny += y[k] * y[k]);
+  return nx && ny ? d / Math.sqrt(nx * ny) : 0;
+}
+
+function cosineStats(xs) {
+  if (!xs.length) return { n: 0 };
+  const s = [...xs].sort((a, b) => a - b);
+  const r = (x) => Math.round(x * 1e6) / 1e6;
+  return { n: s.length, mean: r(s.reduce((a, x) => a + x, 0) / s.length), min: r(s[0]), p01: r(s[Math.floor(s.length * 0.01)]), median: r(s[Math.floor(s.length / 2)]) };
+}
+
+/**
+ * --add-chunk-vecs: chunk_vecs added to a finished pack. Nothing else in the file changes: not its text, index or
+ * lead_vecs, and of meta only the key `vectors` (how chunk_vecs were made) is written.
+ */
+async function addChunkVecsOnly(opts) {
+  const t0 = Date.now();
+  if (!existsSync(opts.out)) throw new Error(`${opts.out} not found (--add-chunk-vecs adds to an existing pack)`);
+  const db = new DatabaseSync(opts.out);
+  const meta = Object.fromEntries(db.prepare("SELECT key, value FROM meta").all().map((r) => [r.key, r.value]));
+  if (meta.format !== "boar-knowledge-pack" || meta.formatVersion !== "2") throw new Error(`${opts.out} is not a format-2 pack`);
+  await useEmbeddingModel({ model: opts.embeddingModel });
+  if (meta.embeddingModelSha256 !== EMBEDDING_MODEL.sha256) {
+    throw new Error(`${opts.out} was embedded with ${meta.embeddingModelSha256 || "no model"}, not ${opts.embeddingModel} (${EMBEDDING_MODEL.sha256})`);
+  }
+  if (Number(meta.dims ?? 384) !== (EMBEDDING_MODEL.dims ?? 384)) throw new Error(`meta.dims ${meta.dims} ≠ ${EMBEDDING_MODEL.dims ?? 384}`);
+  const vectors = await addVectorsGpu(db, opts);
+  db.prepare("INSERT OR REPLACE INTO meta VALUES ('vectors', ?)").run(JSON.stringify(vectors));
+  const chunks = db.prepare("SELECT COUNT(*) AS n FROM chunks").get().n;
+  db.close();
+  if (vectors.chunkVecs !== chunks) throw new Error(`chunk_vecs has ${vectors.chunkVecs} rows, chunks ${chunks}`);
+  const summary = { file: opts.out, sizeBytes: statSync(opts.out).size, sha256: await sha256File(opts.out), chunks, vectors, buildSeconds: Math.round((Date.now() - t0) / 1000) };
+  writeFileSync(`${opts.out}.json`, `${JSON.stringify(summary, null, 2)}\n`);
+  console.log(JSON.stringify(summary, null, 2));
+}
+
+/**
+ * --refresh-escaped-leads: the CPU builder ran llama-embedding without --no-escape, so a lead with "\theta", "\n" or "\\"
+ * was embedded with the escape applied. This embeds those leads again (same text, same CPU path, now with --no-escape,
+ * same int8 encoding) and rewrites only their lead_vecs rows, in place. Nothing else in the file changes, apart from
+ * meta.vectors.escapedLeadsRefreshed (how many, how, and the cosine of each new vector to the old one).
+ */
+async function refreshEscapedLeads(opts) {
+  const t0 = Date.now();
+  if (!existsSync(opts.out)) throw new Error(`${opts.out} not found (--refresh-escaped-leads changes an existing pack)`);
+  const db = new DatabaseSync(opts.out);
+  const meta = Object.fromEntries(db.prepare("SELECT key, value FROM meta").all().map((r) => [r.key, r.value]));
+  if (meta.format !== "boar-knowledge-pack" || meta.formatVersion !== "2") throw new Error(`${opts.out} is not a format-2 pack`);
+  await useEmbeddingModel({ model: opts.embeddingModel, llamaBin: opts.llamaEmbedding });
+  if (meta.embeddingModelSha256 !== EMBEDDING_MODEL.sha256) {
+    throw new Error(`${opts.out} was embedded with ${meta.embeddingModelSha256 || "no model"}, not ${opts.embeddingModel} (${EMBEDDING_MODEL.sha256})`);
+  }
+  const dims = EMBEDDING_MODEL.dims ?? 384;
+  if (Number(meta.dims ?? 384) !== dims) throw new Error(`meta.dims ${meta.dims} ≠ ${dims}`);
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'lead_vecs'").get()) throw new Error(`${opts.out} has no lead_vecs`);
+  const stored = db.prepare("SELECT vec FROM lead_vecs WHERE article_id = ?");
+  // The leads addLeadEmbeddings embedded (same batches, same text), kept when the text has a processed escape.
+  const affected = [];
+  const old = [];
+  let seen = 0;
+  for (const batch of leadBatches(db, 50000, 0, opts.wiki.source)) {
+    for (const l of batch) {
+      const s = stored.get(l.articleId);
+      if (!s) continue;
+      seen++;
+      if (changedByEscapes(referenceText(l.title, l.body))) (affected.push(l), old.push(Buffer.from(s.vec)));
+    }
+  }
+  const total = db.prepare("SELECT COUNT(*) AS n FROM lead_vecs").get().n;
+  if (seen !== total) throw new Error(`found the lead text of ${seen} of ${total} lead_vecs rows; nothing changed`);
+  log(`--refresh-escaped-leads: ${affected.length} of ${total} leads have a processed escape`);
+  if (!affected.length) {
+    // Nothing to fix: the file isn't written at all (not even meta), so it stays byte for byte as it was.
+    db.close();
+    console.log(JSON.stringify({ file: opts.out, leads: 0, of: total, unchanged: true }, null, 2));
+    return;
+  }
+  const cos = [];
+  {
+    const cache = `${opts.out}.escaped-leads-${EMBEDDING_MODEL.sha256.slice(0, 12)}-${affected.length}.f32`;
+    const { data, scales } = quantizeInt8(await embedChunks(affected, cache, opts.embedThreads), dims);
+    const upd = db.prepare("UPDATE lead_vecs SET scale = ?, vec = ? WHERE article_id = ?");
+    db.exec("BEGIN");
+    affected.forEach((l, i) => {
+      const v = Buffer.from(data.buffer, data.byteOffset + i * dims, dims);
+      upd.run(scales[i], v, l.articleId);
+      cos.push(int8Cosine(v, old[i]));
+    });
+    db.exec("COMMIT");
+    rmSync(cache, { force: true });
+  }
+  const vectors = meta.vectors ? JSON.parse(meta.vectors) : {};
+  vectors.escapedLeadsRefreshed = {
+    embedder: `llama-embedding --no-escape (CPU) ${opts.llamaEmbedding}`,
+    rule: "lead text (title + newline + lead chunk, 1200 chars) changed by llama.cpp string_process_escapes",
+    leads: affected.length,
+    of: total,
+    cosineToOld: cosineStats(cos),
+    at: new Date().toISOString(),
+  };
+  db.prepare("INSERT OR REPLACE INTO meta VALUES ('vectors', ?)").run(JSON.stringify(vectors));
+  db.close();
+  const summaryFile = `${opts.out}.json`;
+  const summary = existsSync(summaryFile) ? JSON.parse(readFileSync(summaryFile, "utf8")) : { file: opts.out };
+  Object.assign(summary, { sizeBytes: statSync(opts.out).size, sha256: await sha256File(opts.out), vectors });
+  summary.escapedLeadsRefreshed = { articleIds: affected.map((l) => l.articleId), seconds: Math.round((Date.now() - t0) / 1000) };
+  writeFileSync(summaryFile, `${JSON.stringify(summary, null, 2)}\n`);
+  console.log(JSON.stringify({ file: opts.out, sha256: summary.sha256, sizeBytes: summary.sizeBytes, ...vectors.escapedLeadsRefreshed }, null, 2));
 }
 
 /** meta.sources / meta.license / meta.manifestSha256 from a topic pack's manifest. */
@@ -834,6 +978,8 @@ function tableBytes(db) {
 
 async function main() {
   const opts = options();
+  if (opts.addChunkVecs) return addChunkVecsOnly(opts);
+  if (opts.refreshEscapedLeads) return refreshEscapedLeads(opts);
   const t0 = Date.now();
   const views = opts.pageviews ? loadPageviews(opts.pageviews, opts.pageviewDays) : null;
   let fullIds = null;
@@ -849,12 +995,23 @@ async function main() {
   if (opts.embedOnly) {
     // Pick up a pack whose text, redirects and index are already written.
     const db = new DatabaseSync(opts.out);
-    if (!opts.embed) {
-      const m = Object.fromEntries(db.prepare("SELECT key, value FROM meta").all().map((r) => [r.key, r.value]));
-      kept = { sha: m.embeddingModelSha256 ?? "", dims: Number(m.dims ?? 384) };
+    const m = Object.fromEntries(db.prepare("SELECT key, value FROM meta").all().map((r) => [r.key, r.value]));
+    if (!opts.embed) kept = { sha: m.embeddingModelSha256 ?? "", dims: Number(m.dims ?? 384) };
+    // Embedding again with another model: the old model's vectors go first. chunk_vecs would otherwise look current
+    // to the app (PassageRerank), and the GPU path resumes after the last id written, keeping old rows.
+    const runSha = opts.embed ? (opts.embeddingModel ? await sha256File(opts.embeddingModel) : EMBEDDING_MODEL.sha256) : null;
+    if (opts.embed) {
+      if (!vectorsStay(m.embeddingModelSha256, runSha)) {
+        const had = (t) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = ?").get(t));
+        const gone = ["chunk_vecs", "lead_vecs"].filter(had);
+        for (const t of gone) db.exec(`DROP TABLE ${t}`);
+        if (gone.length) log(`${gone.join(", ")} dropped: made by ${m.embeddingModelSha256?.slice(0, 12) || "no model"}, this run embeds with ${runSha.slice(0, 12)}`);
+      }
     }
     // With --no-embed this only rewrites the metadata and keeps existing embeddings.
     db.exec(`PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; ${opts.embed && !opts.embedServer ? "DROP TABLE IF EXISTS lead_vecs;" : ""} DELETE FROM meta;`);
+    // The model of the vectors being written, kept from the start: an interrupted GPU run resumes its own rows.
+    if (runSha) db.prepare("INSERT INTO meta VALUES ('embeddingModelSha256', ?)").run(runSha);
     const n = (sql) => db.prepare(sql).get().n;
     const stats = {
       articles: n("SELECT COUNT(*) AS n FROM articles"),
@@ -937,7 +1094,7 @@ async function main() {
     params: JSON.stringify({ capChars: opts.capChars, allFull: opts.allFull, fullTop: opts.fullTop, leadChars: opts.leadChars, chunkChars: opts.chunkChars, blockKb: opts.blockBytes / 1024, zlevel: opts.zlevel, limit: opts.limit, embedTop: opts.embedTop }),
     builtAt: new Date().toISOString(),
   };
-  const setMeta = w.db.prepare("INSERT INTO meta VALUES (?, ?)");
+  const setMeta = w.db.prepare("INSERT OR REPLACE INTO meta VALUES (?, ?)");
   for (const [k, v] of Object.entries(meta)) setMeta.run(k, String(v));
   const tables = tableBytes(w.db);
   w.db.close();

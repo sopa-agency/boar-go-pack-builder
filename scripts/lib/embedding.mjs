@@ -70,12 +70,41 @@ export function sha256File(path) {
 
 const LLAMA_SEP = "\n<#boar-sep#>\n";
 
+const HEX = /^[0-9a-fA-F]$/;
+const C_SPACE = /^[ \t\n\v\f\r]$/;
+
+/**
+ * llama.cpp's string_process_escapes (common/common.cpp), what llama-embedding did to its input file before --no-escape:
+ * \n \r \t \' \" \\ become the character, \xHH the byte (strtol on the two characters, so " a", "+a" and "-a" count too),
+ * any other backslash stays. \xHH gives the char code here, not a raw byte: enough to tell whether a text was changed.
+ */
+export function processEscapes(s) {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] !== "\\" || i + 1 >= s.length) {
+      out += s[i];
+      continue;
+    }
+    const c = s[++i];
+    const simple = { n: "\n", r: "\r", t: "\t", "'": "'", '"': '"', "\\": "\\" }[c];
+    if (simple !== undefined) out += simple;
+    else if (c === "x" && i + 2 < s.length && (HEX.test(s[i + 1]) || C_SPACE.test(s[i + 1]) || s[i + 1] === "+" || s[i + 1] === "-") && HEX.test(s[i + 2])) {
+      out += String.fromCharCode(Number.parseInt(s.slice(i + 1, i + 3).trim(), 16) & 0xff);
+      i += 2;
+    } else out += `\\${c}`;
+  }
+  return out;
+}
+
+/** True when llama-embedding without --no-escape embedded something other than `text`. */
+export const changedByEscapes = (text) => text.includes("\\") && processEscapes(text) !== text;
+
 /** Vectors of `texts` from llama-embedding (L2-normalized, the model's own pooling), in order. */
 function llamaEmbedding(bin, model, texts, threads) {
   const file = join(tmpdir(), `boar-embed-${process.pid}-${Math.random().toString(36).slice(2)}.txt`);
   // The separator must not occur in a text, and a text must not be empty.
   writeFileSync(file, texts.map((t) => t.replaceAll(LLAMA_SEP, "\n").trim() || ".").join(LLAMA_SEP));
-  const args = ["-m", model, "-f", file, "--embd-separator", LLAMA_SEP, "--embd-normalize", "2", "--embd-output-format", "json",
+  const args = ["-m", model, "-f", file, "--no-escape", "--embd-separator", LLAMA_SEP, "--embd-normalize", "2", "--embd-output-format", "json",
     "-c", "512", "-b", "2048", "-ub", "2048", "-t", String(threads)];
   return new Promise((ok, fail) => execFile(bin, args, { maxBuffer: 1 << 30 }, (err, stdout, stderr) => {
     rmSync(file, { force: true });
