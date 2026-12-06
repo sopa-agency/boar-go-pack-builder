@@ -684,8 +684,9 @@ async function addLeadEmbeddings(db, opts) {
     }
     db.exec("COMMIT");
     if (leads.length) {
-      // The model's SHA is in the name: vectors cached by another model are never reused.
-      const cache = `${opts.out}.leads-${EMBEDDING_MODEL.sha256.slice(0, 12)}-${n}-${leads.length}.f32`;
+      // The model's SHA is in the name: vectors cached by another model are never reused. "ne": embedded with
+      // --no-escape, so a cache from before it (escapes processed) is never reused either.
+      const cache = `${opts.out}.leads-ne-${EMBEDDING_MODEL.sha256.slice(0, 12)}-${n}-${leads.length}.f32`;
       caches.push(cache);
       const { data, scales } = quantizeInt8(await embedChunks(leads, cache, opts.embedThreads), dims);
       db.exec("BEGIN");
@@ -998,8 +999,8 @@ async function main() {
     if (!opts.embed) kept = { sha: m.embeddingModelSha256 ?? "", dims: Number(m.dims ?? 384) };
     // Embedding again with another model: the old model's vectors go first. chunk_vecs would otherwise look current
     // to the app (PassageRerank), and the GPU path resumes after the last id written, keeping old rows.
+    const runSha = opts.embed ? (opts.embeddingModel ? await sha256File(opts.embeddingModel) : EMBEDDING_MODEL.sha256) : null;
     if (opts.embed) {
-      const runSha = opts.embeddingModel ? await sha256File(opts.embeddingModel) : EMBEDDING_MODEL.sha256;
       if (!vectorsStay(m.embeddingModelSha256, runSha)) {
         const had = (t) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = ?").get(t));
         const gone = ["chunk_vecs", "lead_vecs"].filter(had);
@@ -1009,6 +1010,8 @@ async function main() {
     }
     // With --no-embed this only rewrites the metadata and keeps existing embeddings.
     db.exec(`PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; ${opts.embed && !opts.embedServer ? "DROP TABLE IF EXISTS lead_vecs;" : ""} DELETE FROM meta;`);
+    // The model of the vectors being written, kept from the start: an interrupted GPU run resumes its own rows.
+    if (runSha) db.prepare("INSERT INTO meta VALUES ('embeddingModelSha256', ?)").run(runSha);
     const n = (sql) => db.prepare(sql).get().n;
     const stats = {
       articles: n("SELECT COUNT(*) AS n FROM articles"),
@@ -1091,7 +1094,7 @@ async function main() {
     params: JSON.stringify({ capChars: opts.capChars, allFull: opts.allFull, fullTop: opts.fullTop, leadChars: opts.leadChars, chunkChars: opts.chunkChars, blockKb: opts.blockBytes / 1024, zlevel: opts.zlevel, limit: opts.limit, embedTop: opts.embedTop }),
     builtAt: new Date().toISOString(),
   };
-  const setMeta = w.db.prepare("INSERT INTO meta VALUES (?, ?)");
+  const setMeta = w.db.prepare("INSERT OR REPLACE INTO meta VALUES (?, ?)");
   for (const [k, v] of Object.entries(meta)) setMeta.run(k, String(v));
   const tables = tableBytes(w.db);
   w.db.close();
